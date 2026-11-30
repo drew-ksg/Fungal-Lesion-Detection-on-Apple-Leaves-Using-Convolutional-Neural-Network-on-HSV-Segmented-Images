@@ -1,48 +1,75 @@
-"""Region classifier: decides whether a candidate region is a lesion, and which disease.
-
-The same model is used for both methods:
-  - Proposed: regions come from HSV candidate boxes.
-  - Baseline: the model is trained and tested on the plain photos, no HSV step.
-
-Classes (index order matters; keep it fixed):
-    0 not_lesion   healthy tissue, veins, background, glare
-    1 apple_scab
-    2 black_rot
-    3 cedar_apple_rust
+"""the CNN detector that predicts lesion boxes and disease labels.
+separate instances will be trained on original images and HSV-masked images.
 """
 
+from __future__ import annotations
+
 import torch
-from torch import nn
-from torchvision import models
 
-CLASSES = ["not_lesion", "apple_scab", "black_rot", "cedar_apple_rust"]
-INPUT_SIZE = 128  # region crops are resized to INPUT_SIZE x INPUT_SIZE
+#imports the detector architecture and its pretrained weights
+from torchvision.models.detection import (
+    FasterRCNN_MobileNet_V3_Large_FPN_Weights,
+    fasterrcnn_mobilenet_v3_large_fpn,
+)
+
+#imports the detector type and the prediction head we'll use
+from torchvision.models.detection.faster_rcnn import (
+    FasterRCNN,
+    FastRCNNPredictor,
+)
 
 
-def build_region_classifier(
-    arch: str = "mobilenet_v3_small",
-    num_classes: int = len(CLASSES),
-    pretrained: bool = True,
-) -> nn.Module:
-    """Return an ImageNet-pretrained CNN with a new final layer for our classes.
+#these numbers label individual boxes, not the entire image
+#0 is reserved for background. healthy images have no lesion boxes.
+CLASSES = (
+    "background",
+    "apple_scab",
+    "black_rot",
+    "cedar_apple_rust",
+)
 
-    arch: "mobilenet_v3_small" (fast, small) or "resnet18" (a common baseline).
-    pretrained=False skips the weight download, useful for offline tests.
-    """
-    if arch == "mobilenet_v3_small":
-        weights = models.MobileNet_V3_Small_Weights.DEFAULT if pretrained else None
-        net = models.mobilenet_v3_small(weights=weights)
-        in_features = net.classifier[-1].in_features
-        net.classifier[-1] = nn.Linear(in_features, num_classes)
-    elif arch == "resnet18":
-        weights = models.ResNet18_Weights.DEFAULT if pretrained else None
-        net = models.resnet18(weights=weights)
-        net.fc = nn.Linear(net.fc.in_features, num_classes)
-    else:
-        raise ValueError(f"unknown arch: {arch}")
-    return net
 
+def build_detector(pretrained: bool = True) -> FasterRCNN:
+    """Build Faster R-CNN with a MobileNetV3 backbone for our three diseases."""
+
+    #loads pretrained detection weights unless we disable them for testing
+    #the first use may download these weights
+    weights = (
+        FasterRCNN_MobileNet_V3_Large_FPN_Weights.DEFAULT
+        if pretrained
+        else None
+    )
+
+    #creates the full object detector
+    #weights_backbone=None prevents a separate backbone download
+    model = fasterrcnn_mobilenet_v3_large_fpn(
+        weights=weights,
+        weights_backbone=None,
+    )
+
+    #gets the number of features entering the original classification layer
+    predictor = model.roi_heads.box_predictor
+
+    #checks the prediction head's type so Pylance recognizes its layers
+    if not isinstance(predictor, FastRCNNPredictor):
+        raise TypeError("expected a FastRCNNPredictor")
+
+    in_features = predictor.cls_score.in_features
+
+    #replaces the original prediction head with one for our four classes
+    #the new head predicts both disease classes and box coordinates
+    model.roi_heads.box_predictor = FastRCNNPredictor(
+        in_features,
+        len(CLASSES),
+    )
+
+    #returns the model. creating it doesn't train it.
+    return model
 
 def device() -> torch.device:
-    """Use the GPU when one is available (Colab, CSUB lab machine)."""
-    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    """Use an NVIDIA CUDA GPU when available, otherwise use the CPU."""
+
+    #this doesn't select Apple Metal; a Mac without CUDA uses the CPU
+    return torch.device(
+        "cuda" if torch.cuda.is_available() else "cpu"
+    )
